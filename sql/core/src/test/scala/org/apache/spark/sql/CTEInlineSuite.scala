@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or, Rand}
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushdownPredicatesAndPruneColumnsForCTEDef}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.adaptive._
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -849,6 +849,110 @@ abstract class CTEInlineSuiteBase
       assert(cteRepartitions.head.collectFirst {
         case p: Project if p.projectList.length == 4 => p
       }.isDefined, "CTE columns should not be pruned.")
+    }
+  }
+
+  test("SPARK-63035: restored CTE references match pruned definitions") {
+    val query =
+      """
+        |WITH v AS (SELECT c3, c1, c2 FROM t),
+        |     vv AS (SELECT c1, c3 FROM v)
+        |SELECT c1, c3 FROM vv WHERE c1 > 5 ORDER BY c1
+        |""".stripMargin
+    val expected = Seq(6L, 7L, 8L, 9L, 11L, 12L, 13L, 14L, 16L, 17L, 18L, 19L)
+      .map(id => Row(id, id * 1000 + 7))
+
+    withTempView("t") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW t AS
+          |SELECT if(id % 5 = 0, null, id) AS c1,
+          |       id * 100 AS c2,
+          |       id * 1000 + 7 AS c3
+          |FROM range(20)
+          |""".stripMargin)
+
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          Seq(InlineCTE().ruleName, PushdownPredicatesAndPruneColumnsForCTEDef.ruleName)
+            .mkString(",")) {
+        checkAnswer(sql(query), expected)
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> InlineCTE().ruleName) {
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-63035: restored nested CTE references retain required attributes") {
+    val query =
+      """
+        |WITH d AS (
+        |  SELECT a FROM t_nested
+        |  WHERE b > (
+        |    WITH n AS (SELECT a, b, c FROM t_nested),
+        |         nn AS (SELECT a, c FROM n WHERE c > 1)
+        |    SELECT max(c) FROM nn
+        |  )
+        |)
+        |SELECT * FROM d WHERE a > 1 ORDER BY a
+        |""".stripMargin
+    val expected = Seq(11L, 12L, 13L, 14L, 16L, 17L, 18L, 19L).map(Row(_))
+
+    withTempView("t_nested") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW t_nested AS
+          |SELECT if(id % 5 = 0, null, id) AS a,
+          |       id AS b,
+          |       id - 10 AS c
+          |FROM range(20)
+          |""".stripMargin)
+
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          Seq(InlineCTE().ruleName, PushdownPredicatesAndPruneColumnsForCTEDef.ruleName)
+            .mkString(",")) {
+        checkAnswer(sql(query), expected)
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> InlineCTE().ruleName) {
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-63035: restored CTE references map saved definition output") {
+    val query =
+      """
+        |WITH d AS (
+        |  SELECT c FROM t_nested
+        |  WHERE d > (
+        |    WITH n AS (SELECT a, b, d, c FROM t_nested),
+        |         nn AS (SELECT d, c, b FROM n WHERE d > 0)
+        |    SELECT max(c) FROM nn
+        |  )
+        |)
+        |SELECT c FROM d WHERE c > 1 ORDER BY c
+        |""".stripMargin
+    val expected = Seq(2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L).map(Row(_))
+
+    withTempView("t_nested") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW t_nested AS
+          |SELECT if(id % 5 = 0, null, id) AS a,
+          |       id AS b,
+          |       id - 10 AS c,
+          |       id * 1000 + 7 AS d
+          |FROM range(20)
+          |""".stripMargin)
+
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          Seq(InlineCTE().ruleName, PushdownPredicatesAndPruneColumnsForCTEDef.ruleName)
+            .mkString(",")) {
+        checkAnswer(sql(query), expected)
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> InlineCTE().ruleName) {
+        checkAnswer(sql(query), expected)
+      }
     }
   }
 

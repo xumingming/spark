@@ -63,12 +63,17 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
    * For the same CTE definition, if any of its references does not have pushable predicates, the
    * combined predicate will be a TRUE literal, which means there will be no predicate push-down
    * for that definition at all, including for its other references.
+   * Saved original plans are traversed in attributes-only mode so restored references retain their
+   * required columns without collecting reference predicates a second time.
    */
-  private def gatherPredicatesAndAttributes(plan: LogicalPlan, cteMap: CTEMap): Unit = {
+  private def gatherPredicatesAndAttributes(
+      plan: LogicalPlan,
+      cteMap: CTEMap,
+      attributesOnly: Boolean = false): Unit = {
     plan match {
       case WithCTE(child, cteDefs) =>
         cteDefs.zipWithIndex.foreach { case (cteDef, precedence) =>
-          gatherPredicatesAndAttributes(cteDef.child, cteMap)
+          gatherPredicatesAndAttributes(cteDef.child, cteMap, attributesOnly)
           // Seed retained attributes with the forced-partitioning keys (if any) so column pruning
           // never drops a partition key the pinned repartition depends on, even when no reference
           // projects it. Only a pin that `ReplaceCTERefWithRepartition` honors, on a
@@ -80,14 +85,26 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
               AttributeSet(h.expressions.flatMap(_.references))
             case _ => AttributeSet.empty
           }
-          cteMap.put(cteDef.id, (cteDef, precedence, Seq.empty, forcedAttrs))
+          // Attribute-only traversal must not replace the live definition or reset its predicates.
+          if (!attributesOnly || !cteMap.contains(cteDef.id)) {
+            cteMap.put(cteDef.id, (cteDef, precedence, Seq.empty, forcedAttrs))
+          }
+          cteDef.originalPlanWithPredicates.foreach { case (originalPlan, _) =>
+            gatherPredicatesAndAttributes(originalPlan, cteMap, attributesOnly = true)
+          }
         }
-        gatherPredicatesAndAttributes(child, cteMap)
+        gatherPredicatesAndAttributes(child, cteMap, attributesOnly)
 
       case PhysicalOperation(projects, predicates, ref: CTERelationRef) =>
         val (cteDef, precedence, preds, attrs) = cteMap(ref.cteId)
-        val attrMapping = AttributeMap(ref.output.zip(cteDef.output))
-        val newPredicates = if (isTruePredicate(preds)) {
+        // Restored references align with the saved definition output, not the pruned child.
+        val refDefOutput = cteDef.originalPlanWithPredicates.map(_._1.output)
+          .filter { originalOutput =>
+            ref.output.size > cteDef.output.size && originalOutput.size == ref.output.size
+          }
+          .getOrElse(cteDef.output)
+        val attrMapping = AttributeMap(ref.output.zip(refDefOutput))
+        val newPredicates = if (attributesOnly || isTruePredicate(preds)) {
           preds
         } else {
           // Only push down deterministic predicates that do not contain forward CTE references.
@@ -116,11 +133,12 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
           AttributeSet(restoreCTEDefAttrs(predicates.flatMap(_.references), attrMapping))
 
         cteMap.update(ref.cteId, (cteDef, precedence, newPredicates, newAttributes))
-        plan.subqueriesAll.foreach(s => gatherPredicatesAndAttributes(s, cteMap))
+        plan.subqueriesAll.foreach(s =>
+          gatherPredicatesAndAttributes(s, cteMap, attributesOnly))
 
       case _ =>
-        plan.children.foreach(c => gatherPredicatesAndAttributes(c, cteMap))
-        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap))
+        plan.children.foreach(c => gatherPredicatesAndAttributes(c, cteMap, attributesOnly))
+        plan.subqueries.foreach(s => gatherPredicatesAndAttributes(s, cteMap, attributesOnly))
     }
   }
 
@@ -162,8 +180,17 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
 
     case cteRef @ CTERelationRef(cteId, _, output, _, _, _, _, _) =>
       val (cteDef, _, _, newAttrSet) = cteMap(cteId)
-      if (needsPruning(cteDef.child, newAttrSet)) {
-        val indices = newAttrSet.toSeq.map(cteDef.output.indexOf)
+      // A restored definition can contain a reference saved before its target was pruned.
+      // Narrow it through the saved definition output even when the live definition already has
+      // the required output.
+      val staleRefDefOutput = cteDef.originalPlanWithPredicates.map(_._1.output)
+        .filter { originalOutput =>
+          output.size > cteDef.output.size && originalOutput.size == output.size &&
+            newAttrSet.subsetOf(cteDef.outputSet)
+        }
+      if (needsPruning(cteDef.child, newAttrSet) || staleRefDefOutput.nonEmpty) {
+        val definitionOutput = staleRefDefOutput.getOrElse(cteDef.output)
+        val indices = newAttrSet.toSeq.map(definitionOutput.indexOf)
         val newOutput = indices.map(output)
         cteRef.copy(output = newOutput)
       } else {
