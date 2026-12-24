@@ -19,7 +19,8 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or, Rand}
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.expressions.ScalarSubquery
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushdownPredicatesAndPruneColumnsForCTEDef}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.adaptive._
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -31,6 +32,16 @@ abstract class CTEInlineSuiteBase
   with AdaptiveSparkPlanHelper {
 
   import testImplicits._
+
+  // ReplaceCTERefWithRepartition has inlined each definition body at its reference by this point.
+  private def cteDefBodiesWithSubquery(df: DataFrame): Seq[RepartitionOperation] = {
+    df.queryExecution.optimizedPlan.collectWithSubqueries {
+      case r: RepartitionOperation
+        if r.child.collect {
+          case p if p.expressions.exists(_.exists(_.isInstanceOf[ScalarSubquery])) => p
+        }.nonEmpty => r
+    }
+  }
 
   test("SPARK-36447: non-deterministic CTE dedup") {
     withTempView("t") {
@@ -849,6 +860,99 @@ abstract class CTEInlineSuiteBase
       assert(cteRepartitions.head.collectFirst {
         case p: Project if p.projectList.length == 4 => p
       }.isDefined, "CTE columns should not be pruned.")
+    }
+  }
+
+  test("SPARK-63035: restored CTE references match pruned definitions") {
+    val query =
+      """
+        |WITH v AS (SELECT c3, c1, c2 FROM t),
+        |     vv AS (SELECT c1, c3 FROM v)
+        |SELECT c1, c3 FROM vv WHERE c1 > 5 ORDER BY c1
+        |""".stripMargin
+    val expected = Seq(6L, 7L, 8L, 9L, 11L, 12L, 13L, 14L, 16L, 17L, 18L, 19L)
+      .map(id => Row(id, id * 1000 + 7))
+
+    withTempView("t") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW t AS
+          |SELECT if(id % 5 = 0, null, id) AS c1,
+          |       id * 100 AS c2,
+          |       id * 1000 + 7 AS c3
+          |FROM range(20)
+          |""".stripMargin)
+
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          Seq(InlineCTE().ruleName, PushdownPredicatesAndPruneColumnsForCTEDef.ruleName)
+            .mkString(",")) {
+        checkAnswer(sql(query), expected)
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> InlineCTE().ruleName) {
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-63035: restored nested CTE references retain required attributes") {
+    val query =
+      """
+        |WITH d AS (
+        |  SELECT a FROM t_nested
+        |  WHERE b > (
+        |    WITH n AS (SELECT a, b, c FROM t_nested)
+        |    SELECT max(c) FROM n
+        |  )
+        |)
+        |SELECT * FROM d WHERE a > 1 ORDER BY a
+        |""".stripMargin
+    val expected = Seq(11L, 12L, 13L, 14L, 16L, 17L, 18L, 19L).map(Row(_))
+
+    withTempView("t_nested") {
+      sql(
+        """
+          |CREATE OR REPLACE TEMP VIEW t_nested AS
+          |SELECT if(id % 5 = 0, null, id) AS a,
+          |       id AS b,
+          |       id - 10 AS c
+          |FROM range(20)
+          |""".stripMargin)
+
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          Seq(InlineCTE().ruleName, PushdownPredicatesAndPruneColumnsForCTEDef.ruleName)
+            .mkString(",")) {
+        checkAnswer(sql(query), expected)
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> InlineCTE().ruleName) {
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-63035: pushed predicate subquery reads a pruned earlier CTE") {
+    withTempView("small") {
+      spark.range(5).createOrReplaceTempView("small")
+      val df = sql(
+        """with x as materialized (select id, id * 2 as v from small),
+          |     n as materialized (select v from x)
+          |select count(*) from n where v > (select min(v) from x)
+          |""".stripMargin)
+      checkAnswer(df, Row(4))
+      assert(cteDefBodiesWithSubquery(df).length == 1)
+    }
+  }
+
+  test("SPARK-63035: predicate subquery over a pruned outer CTE") {
+    withTempView("small") {
+      spark.range(5).createOrReplaceTempView("small")
+      val df = sql(
+        """with x as materialized (select id, id * 2 as v from small)
+          |select (with n as materialized (select v from x)
+          |        select count(*) from n where v > (select min(v) from x)) z
+          |""".stripMargin)
+      checkAnswer(df, Row(4))
+      // Master keeps this nested predicate at the reference. SPARK-61957 separately enables
+      // pushing it into n, which must remain safe with this snapshot synchronization.
     }
   }
 
